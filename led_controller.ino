@@ -2,51 +2,64 @@
 #include <ArduinoOTA.h>
 #include "secrets.h"
 
-#include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
+#include "ESP32-HUB75-MatrixPanel-I2S-DMA.h"
+#include "ESP32-VirtualMatrixPanel-I2S-DMA.h"
 
-// =====================================================
-// HUB75 PANEL CONFIGURATION
-// =====================================================
+// ======================================================
+// PANEL CONFIGURATION
+// ======================================================
 
-// Start with ONE panel.
-// Once this works we'll add the second panel.
+// Each physical panel is 64 x 32
 #define PANEL_RES_X 64
 #define PANEL_RES_Y 32
-#define PANEL_CHAIN 1
 
-// ESP32 GPIO assignments.
-// These MUST correspond to our physical wiring.
+// Two panels side-by-side
+#define NUM_ROWS 1
+#define NUM_COLS 2
 
-#define R1_PIN   25
-#define G1_PIN   26
-#define B1_PIN   27
-
-#define R2_PIN   14
-#define G2_PIN   12
-#define B2_PIN   13
-
-#define A_PIN    23
-#define B_PIN    19
-#define C_PIN     5
-#define D_PIN    17
-
-// Not required for our 32-pixel-high panel.
-#define E_PIN    -1
-
-#define LAT_PIN   4
-#define OE_PIN   15
-#define CLK_PIN  16
+// One horizontal chain
+#define VIRTUAL_MATRIX_CHAIN_TYPE CHAIN_NONE
 
 
-MatrixPanel_I2S_DMA *display = nullptr;
+// ======================================================
+// ESP32 -> HUB75 PIN MAPPING
+// ======================================================
+
+HUB75_I2S_CFG::i2s_pins _pins = {
+  25,   // R1
+  26,   // G1
+  27,   // B1
+
+  14,   // R2
+  12,   // G2
+  13,   // B2
+
+  23,   // A
+  19,   // B
+   5,   // C
+  17,   // D
+  -1,   // E - not used
+
+   4,   // LAT
+  15,   // OE
+  16    // CLK
+};
 
 
-// =====================================================
+// ======================================================
+// DISPLAY OBJECTS
+// ======================================================
+
+MatrixPanel_I2S_DMA *dma_display = nullptr;
+VirtualMatrixPanel *display = nullptr;
+
+
+// ======================================================
 // SETUP
-// =====================================================
+// ======================================================
 
-void setup() {
-
+void setup()
+{
   Serial.begin(115200);
   delay(500);
 
@@ -54,97 +67,120 @@ void setup() {
   Serial.println("Starting Hot Tub LED Display...");
 
 
-  // ===================================================
-  // HUB75 DISPLAY
-  // ===================================================
-
-  HUB75_I2S_CFG::i2s_pins pins = {
-    R1_PIN,
-    G1_PIN,
-    B1_PIN,
-
-    R2_PIN,
-    G2_PIN,
-    B2_PIN,
-
-    A_PIN,
-    B_PIN,
-    C_PIN,
-    D_PIN,
-    E_PIN,
-
-    LAT_PIN,
-    OE_PIN,
-    CLK_PIN
-  };
+  // ----------------------------------------------------
+  // Configure HUB75 DMA
+  //
+  // 1/8 scan panels are represented to the DMA engine
+  // as double-width / half-height.
+  // ----------------------------------------------------
 
   HUB75_I2S_CFG mxconfig(
-    PANEL_RES_X,
-    PANEL_RES_Y,
-    PANEL_CHAIN,
-    pins
+    PANEL_RES_X * 2,
+    PANEL_RES_Y / 2,
+    NUM_ROWS * NUM_COLS,
+    _pins
   );
 
-  // Conservative speed for initial testing.
-  mxconfig.i2sspeed = HUB75_I2S_CFG::HZ_10M;
+  mxconfig.clkphase = false;
 
-  display = new MatrixPanel_I2S_DMA(mxconfig);
 
-  if (!display->begin()) {
-    Serial.println("ERROR: Matrix allocation failed!");
+  // ----------------------------------------------------
+  // Create physical DMA display
+  // ----------------------------------------------------
+
+  dma_display = new MatrixPanel_I2S_DMA(mxconfig);
+
+  // Keep brightness fairly low while testing
+  dma_display->setBrightness8(40);
+
+  if (!dma_display->begin())
+  {
+    Serial.println("ERROR: DMA memory allocation failed!");
+    return;
   }
-  else {
-    Serial.println("Matrix initialised.");
-  }
 
-  // Deliberately low brightness for first test.
-  display->setBrightness8(40);
+  dma_display->clearScreen();
 
-  display->clearScreen();
+  Serial.println("DMA display initialised.");
 
 
-  // ===================================================
-  // WIFI
-  // ===================================================
+  // ----------------------------------------------------
+  // Create virtual 128 x 32 display
+  // ----------------------------------------------------
+
+  display = new VirtualMatrixPanel(
+    *dma_display,
+    NUM_ROWS,
+    NUM_COLS,
+    PANEL_RES_X,
+    PANEL_RES_Y,
+    VIRTUAL_MATRIX_CHAIN_TYPE
+  );
+
+
+  // *** IMPORTANT ***
+  // Tell the library these are 64x32 1/8 scan panels.
+  //
+  // The library will now perform the pixel remapping
+  // internally.
+  // ----------------------------------------------------
+
+  display->setPhysicalPanelScanRate(FOUR_SCAN_32PX_HIGH);
+
+
+  Serial.print("Virtual display size: ");
+  Serial.print(display->width());
+  Serial.print(" x ");
+  Serial.println(display->height());
+
+
+  // ====================================================
+  // WiFi
+  // ====================================================
+
+  Serial.println("Connecting to WiFi...");
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
-  Serial.print("Connecting to WiFi");
-
-  while (WiFi.status() != WL_CONNECTED) {
+  while (WiFi.status() != WL_CONNECTED)
+  {
     delay(500);
     Serial.print(".");
   }
 
   Serial.println();
   Serial.println("WiFi connected!");
+
   Serial.print("IP address: ");
   Serial.println(WiFi.localIP());
 
 
-  // ===================================================
+  // ====================================================
   // OTA
-  // ===================================================
+  // ====================================================
 
   ArduinoOTA
-    .onStart([]() {
+    .onStart([]()
+    {
       Serial.println("OTA Start");
     })
 
-    .onEnd([]() {
+    .onEnd([]()
+    {
       Serial.println("\nOTA End");
     })
 
-    .onProgress([](unsigned int progress, unsigned int total) {
+    .onProgress([](unsigned int progress, unsigned int total)
+    {
       Serial.printf(
         "Progress: %u%%\r",
-        (progress / (total / 100))
+        progress / (total / 100)
       );
     })
 
-    .onError([](ota_error_t error) {
-
+    .onError([](ota_error_t error)
+    {
       Serial.printf("Error[%u]: ", error);
 
       if (error == OTA_AUTH_ERROR)
@@ -169,55 +205,50 @@ void setup() {
   Serial.println("OTA Ready");
 
 
-  // ===================================================
-  // FIRST LED TEST
-  // ===================================================
+  // ====================================================
+  // DISPLAY TEST
+  // ====================================================
 
   display->clearScreen();
 
-  // RED
-  display->fillRect(
-    2,
-    2,
-    18,
-    28,
+  display->setTextWrap(false);
+  display->setTextSize(2);
+
+  // HOT TUB
+  display->setTextColor(
+    display->color565(255, 255, 255)
+  );
+
+  display->setCursor(2, 2);
+  display->print("HOT TUB");
+
+
+  // 38.5 C
+  display->setTextColor(
     display->color565(255, 0, 0)
   );
 
-  // GREEN
-  display->fillRect(
-    23,
-    2,
-    18,
-    28,
-    display->color565(0, 255, 0)
-  );
+  display->setCursor(25, 18);
+  display->print("38.5C");
 
-  // BLUE
-  display->fillRect(
-    44,
-    2,
-    18,
-    28,
-    display->color565(0, 0, 255)
-  );
 
-  Serial.println("RGB test pattern drawn.");
+  Serial.println("HOT TUB display test drawn.");
 }
 
 
-// =====================================================
+// ======================================================
 // LOOP
-// =====================================================
+// ======================================================
 
-void loop() {
-
+void loop()
+{
   ArduinoOTA.handle();
 
   static unsigned long last = 0;
 
-  if (millis() - last > 2000) {
-    Serial.println("OTA is AWESOME!");
+  if (millis() - last > 5000)
+  {
+    Serial.println("Hot Tub LED controller running.");
     last = millis();
   }
 }
